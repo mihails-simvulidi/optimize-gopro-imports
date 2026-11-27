@@ -4,8 +4,13 @@ param (
 
     [long]$MinimumFreeBytes = 16GB,
 
-    [string]$LogFilePath = "$PSScriptRoot\logs$([IO.Path]::DirectorySeparatorChar)"
+    [string]$LogFilePath
 )
+
+# $PSScriptRoot is empty in param defaults on Windows PowerShell 5.1
+if (-not $LogFilePath) {
+    $LogFilePath = "$PSScriptRoot\logs$([IO.Path]::DirectorySeparatorChar)"
+}
 
 function Get-HumanReadableSize {
     param (
@@ -78,6 +83,16 @@ function Write-Log {
     Write-Host "$(Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff") $Message"
 }
 
+function Test-FileExtensionMatch {
+    param (
+        [string]$FileName,
+        [string[]]$Extensions
+    )
+    
+    $fileExtension = [System.IO.Path]::GetExtension($FileName).ToLower()
+    return $Extensions | Where-Object { $_.ToLower() -eq $fileExtension }
+}
+
 Start-Transcript -Append -LiteralPath "$LogFilePath$(Get-Date -Format "yyyy-MM-dd-HH-mm").log"
 
 try {
@@ -88,7 +103,7 @@ try {
 
     Register-ObjectEvent -InputObject $watcher -EventName Created -Action {
         # Write-Log "Directory or file creation detected: $($Event.SourceEventArgs.FullPath)"
-        if ((Split-Path -Extension -Path $Event.SourceEventArgs.Name) -iin '.LRV', '.THM') {
+        if (Test-FileExtensionMatch -FileName $Event.SourceEventArgs.Name -Extensions '.LRV', '.THM') {
             Remove-File -ErrorAction SilentlyContinue -File $Event.SourceEventArgs.FullPath
         }
     } | Out-Null
@@ -107,6 +122,10 @@ try {
 
     $drive = (Get-Item $ImportPath).PSDrive
     $scriptLastWriteTime = Get-ScriptLastWriteTime
+
+    # When stopped via Task Scheduler, only the parent (wscript.exe) is killed, so exit once it is gone.
+    $parentProcessId = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+    $parentProcess = Get-Process -Id $parentProcessId -ErrorAction SilentlyContinue
 
     while ($true) {
         if ($drive.Free -lt $MinimumFreeBytes) {
@@ -130,10 +149,16 @@ try {
         else {
             $sleepUntil = $endOfCurrentMinute
         }
-        Start-Sleep -Duration ($sleepUntil - $currentTime)
+        $sleepDuration = [math]::Max(0, ($sleepUntil - $currentTime).TotalMilliseconds)
+        Start-Sleep -Milliseconds $sleepDuration
+
+        if ($parentProcess -and $parentProcess.HasExited) {
+            Write-Log "Parent process has exited - exiting."
+            break
+        }
 
         if ((Get-ScriptLastWriteTime) -gt $scriptLastWriteTime) {
-            Write-Log "Script has been modified — exiting."
+            Write-Log "Script has been modified - exiting."
             break
         }
     }
